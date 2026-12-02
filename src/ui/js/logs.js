@@ -181,21 +181,31 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
       nextAfter = null;
     }
 
-    // Drop oldest rows beyond the cap while following the live tail; while the
-    // user reads scrolled-up history, only trim past the hard limit.
+    // Drop rows beyond the cap, biasing the kept window so the rows currently
+    // visible in the viewport survive the trim; renderLogs() then re-anchors
+    // the scroll position to them. Rows dropped from the newest end stay
+    // reachable via nextAfter, oldest-end drops via nextBefore.
     if (mode === 'tail' || mode === 'newer') {
       const limit = (mode === 'newer' || isAtBottom()) ? MAX_ROWS : HARD_MAX_ROWS;
       if (allRows.length > limit) {
-        allRows = allRows.slice(allRows.length - MAX_ROWS);
+        const anchor = captureScrollAnchor();
+        let start = allRows.length - MAX_ROWS; // default: keep the newest rows
+        if (anchor) {
+          const anchorIdx = allRows.findIndex(row => row.id === anchor.id);
+          if (anchorIdx !== -1 && anchorIdx < start) start = anchorIdx;
+        }
+        if (start + MAX_ROWS < allRows.length) nextAfter = allRows[start + MAX_ROWS].id;
+        allRows = allRows.slice(start, start + MAX_ROWS);
         nextBefore = allRows[0].id;
         changed = true;
       }
     } else if (mode === 'older' && allRows.length > HARD_MAX_ROWS) {
-      // Directional cap while scrolling up through history: drop the newest
-      // rows and point nextAfter at them so they stay reachable by scrolling
-      // back down (or via the jump-to-end button).
-      nextAfter = allRows[MAX_ROWS].id;
-      allRows = allRows.slice(0, MAX_ROWS);
+      // Directional cap while scrolling up through history: trim only enough
+      // newest rows to get back under the hard limit, so the rows the user is
+      // reading survive; the dropped rows stay reachable via nextAfter (scroll
+      // back down or use the jump-to-end button).
+      nextAfter = allRows[HARD_MAX_ROWS].id;
+      allRows = allRows.slice(0, HARD_MAX_ROWS);
       changed = true;
     }
 
@@ -281,6 +291,24 @@ function startResize(e) {
 
 // scrollMode: 'keep' (stick to bottom if already there), 'top', 'older' (keep
 // viewport anchored on the same rows after prepending), 'newer' (keep position)
+
+// Topmost row still (partially) visible in the viewport, with its offset from
+// the viewport top. Used to bias cap trims toward the rows the user is looking
+// at and to restore the scroll position relative to that row after re-renders.
+function captureScrollAnchor() {
+  const rows = logList.querySelectorAll('.log-row[data-id]');
+  if (!rows.length) return null;
+  const top = logList.scrollTop;
+  let lo = 0, hi = rows.length - 1, best = null;
+  while (lo <= hi) { // offsetTop is monotonic in document order
+    const mid = (lo + hi) >> 1;
+    const el = rows[mid];
+    if (el.offsetTop + el.offsetHeight > top) { best = el; hi = mid - 1; }
+    else lo = mid + 1;
+  }
+  return best ? { id: Number(best.dataset.id), offset: best.offsetTop - top } : null;
+}
+
 function renderLogs(scrollMode = 'keep') {
   _renderStale = false; // every path below rewrites the list contents
   const rawFilter = filterInput.value.trim();
@@ -352,6 +380,7 @@ function renderLogs(scrollMode = 'keep') {
   const wasAtBottom = logList.scrollHeight - logList.scrollTop <= logList.clientHeight + 8;
   const prevScrollHeight = logList.scrollHeight;
   const prevScrollTop = logList.scrollTop;
+  const anchor = scrollMode === 'top' ? null : captureScrollAnchor();
 
   const rawMode = document.getElementById('raw-mode-toggle').checked;
   const parts = [];
@@ -375,7 +404,7 @@ function renderLogs(scrollMode = 'keep') {
     const crashBtn = r.crashDecode ? `<button class="crash-btn${isPending ? ' pending' : ''}" data-id="${r.id}" title="${isPending ? 'Crash decode in progress…' : 'Click to view decoded stack trace'}">${isPending ? '&#x23F3; Decoding Crash…' : '&#x1F50D; View Crash Decode'}</button>` : '';
     if (rawMode) {
       r._rawHtml ??= escHtml(r.raw || '');
-      parts.push(`<div class="log-row raw-row${cls?' '+cls:''}${extraCls}">${crashBtn}${r._rawHtml}</div>`);
+      parts.push(`<div class="log-row raw-row${cls?' '+cls:''}${extraCls}" data-id="${r.id}">${crashBtn}${r._rawHtml}</div>`);
       continue;
     }
     // cache formatted/escaped cells per row; they are immutable after ingest
@@ -389,16 +418,20 @@ function renderLogs(scrollMode = 'keep') {
       app:  `<span class="col-app" title="${r._appHtml}">${r._appHtml}</span>`,
       msg:  `<span class="col-msg">${crashBtn}${r._msgHtml}</span>`,
     };
-    parts.push(`<div class="log-row${cls?' '+cls:''}${extraCls}">${columns.filter(c => c.visible).map(c => cellMap[c.id]||'').join('')}</div>`);
+    parts.push(`<div class="log-row${cls?' '+cls:''}${extraCls}" data-id="${r.id}">${columns.filter(c => c.visible).map(c => cellMap[c.id]||'').join('')}</div>`);
   }
   logList.innerHTML = parts.join('');
 
+  const anchorEl = anchor ? logList.querySelector(`.log-row[data-id="${anchor.id}"]`) : null;
   if (shouldAnchorBootHead || scrollMode === 'top') {
     logList.scrollTop = 0;
-  } else if (scrollMode === 'older') {
-    logList.scrollTop = prevScrollTop + (logList.scrollHeight - prevScrollHeight);
   } else if (scrollMode === 'keep' && autoScroll.checked && wasAtBottom) {
     logList.scrollTop = logList.scrollHeight;
+  } else if (anchorEl) {
+    // keep the anchored row at the same viewport offset it had before
+    logList.scrollTop = anchorEl.offsetTop - anchor.offset;
+  } else if (scrollMode === 'older') {
+    logList.scrollTop = prevScrollTop + (logList.scrollHeight - prevScrollHeight);
   } else {
     logList.scrollTop = prevScrollTop;
   }
