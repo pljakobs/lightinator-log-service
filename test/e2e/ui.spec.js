@@ -652,32 +652,38 @@ test("tail catch-up is bounded by per-IP rows, not the global id gap", async ({ 
   }
 });
 
-test("scrolling up through history enforces the hard cap and keeps newer rows reachable", async ({ page }) => {
-  // Synthetic 1000-row dataset so the window can grow past HARD_MAX_ROWS (3x cap).
-  const TOTAL = 1000;
+// Serve a synthetic contiguous log dataset (ids 1..total) for one IP,
+// mirroring storage.getLogs cursor semantics, so tests can page far beyond
+// what the UDP fixture provides.
+async function routeSyntheticLogs(page, total = 1000) {
   const mkRow = (id) => ({
     id, receivedAt: new Date(1700000000000 + id * 1000).toISOString(), sourceIp: "127.0.0.1",
     priority: 14, tag: "lightinator", app: "app", message: `row ${id}`,
     raw: `row ${id}`, boot: 1, crashRaw: null, crashDecode: null,
   });
+  await page.route("**/api/v1/logs?*", (route) => {
+    const url = new URL(route.request().url());
+    const limit = Number(url.searchParams.get("limit") || 200);
+    const before = Number(url.searchParams.get("before") || 0);
+    const from = Number(url.searchParams.get("from") || 0);
+    let start, end; // inclusive id range
+    if (from > 0) { start = from; end = Math.min(total, from + limit - 1); }
+    else if (before > 0) { end = before - 1; start = Math.max(1, end - limit + 1); }
+    else { end = total; start = total - limit + 1; }
+    const items = [];
+    for (let id = start; id <= end; id++) items.push(mkRow(id));
+    route.fulfill({ json: {
+      items, total,
+      nextBefore: start > 1 ? start : null,
+      nextAfter: from > 0 ? (end < total ? end + 1 : null) : (before > 0 ? before : null),
+    } });
+  });
+}
+
+test("scrolling up through history enforces the hard cap and keeps newer rows reachable", async ({ page }) => {
+  // Synthetic 1000-row dataset so the window can grow past HARD_MAX_ROWS (3x cap).
   try {
-    await page.route("**/api/v1/logs?*", (route) => {
-      const url = new URL(route.request().url());
-      const limit = Number(url.searchParams.get("limit") || 200);
-      const before = Number(url.searchParams.get("before") || 0);
-      const from = Number(url.searchParams.get("from") || 0);
-      let start, end; // inclusive id range, mirrors storage.getLogs semantics
-      if (from > 0) { start = from; end = Math.min(TOTAL, from + limit - 1); }
-      else if (before > 0) { end = before - 1; start = Math.max(1, end - limit + 1); }
-      else { end = TOTAL; start = TOTAL - limit + 1; }
-      const items = [];
-      for (let id = start; id <= end; id++) items.push(mkRow(id));
-      route.fulfill({ json: {
-        items, total: TOTAL,
-        nextBefore: start > 1 ? start : null,
-        nextAfter: from > 0 ? (end < TOTAL ? end + 1 : null) : (before > 0 ? before : null),
-      } });
-    });
+    await routeSyntheticLogs(page);
     // cap must be set before logs.js is (re)loaded
     await page.evaluate(() => localStorage.setItem("lls-max-rows", "200"));
     await page.reload();
@@ -699,15 +705,105 @@ test("scrolling up through history enforces the hard cap and keeps newer rows re
       const m = await import("/js/logs.js");
       return { ids: m.getRows().map((r) => r.id), cursors: m.getCursors() };
     });
-    // newest rows were discarded down to the cap...
+    // newest rows were discarded back down to the hard limit...
     expect(state.ids[0]).toBe(201);
-    expect(state.ids[state.ids.length - 1]).toBe(400);
+    expect(state.ids[state.ids.length - 1]).toBe(800);
     // ...but stay reachable: nextAfter points at the first dropped row,
     // exactly what the scroll-down handler passes to fetchLogs
-    expect(state.cursors.nextAfter).toBe(401);
+    expect(state.cursors.nextAfter).toBe(801);
     await page.evaluate((from) => window.fetchLogs({ from, mode: "newer" }), state.cursors.nextAfter);
     const ids = await page.evaluate(async () => (await import("/js/logs.js")).getRows().map((r) => r.id));
-    expect(ids[ids.length - 1]).toBe(600);
+    expect(ids[ids.length - 1]).toBe(1000);
+  } finally {
+    await page.unroute("**/api/v1/logs?*");
+    await page.evaluate(() => localStorage.removeItem("lls-max-rows"));
+  }
+});
+
+// Helpers for the scroll-anchoring tests: read the topmost (partially)
+// visible row and its on-screen position inside the browser.
+const anchorProbe = `(() => {
+  const list = document.getElementById("log-list");
+  const rows = [...list.querySelectorAll(".log-row[data-id]")];
+  const el = rows.find((r) => r.offsetTop + r.offsetHeight > list.scrollTop);
+  return el ? { id: Number(el.dataset.id), screenTop: el.getBoundingClientRect().top } : null;
+})()`;
+const rowScreenTop = (page, id) => page.evaluate((rowId) => {
+  const el = document.querySelector('.log-row[data-id="' + rowId + '"]');
+  return el ? el.getBoundingClientRect().top : null;
+}, id);
+
+test("loading newer rows at the cap keeps the viewport anchored on visible rows", async ({ page }) => {
+  try {
+    await routeSyntheticLogs(page);
+    await page.evaluate(() => localStorage.setItem("lls-max-rows", "200"));
+    await page.reload();
+    await page.locator('.source-item[data-ip="127.0.0.1"]').click();
+    await expect(page.locator(".log-row")).toHaveCount(200); // ids 801..1000
+
+    // Move into history (window 201..400) like a boot jump does.
+    await page.evaluate(() => window.fetchLogs({ from: 201, mode: "jump" }));
+    await expect
+      .poll(() => page.evaluate(async () => (await import("/js/logs.js")).getCursors().nextAfter))
+      .not.toBeNull();
+
+    // Scroll to the window bottom; capture the topmost visible row before the
+    // scroll handler fetches the next page (from=nextAfter).
+    const anchor = await page.evaluate(`(() => {
+      const list = document.getElementById("log-list");
+      list.scrollTop = list.scrollHeight;
+      return ${anchorProbe};
+    })()`);
+    expect(anchor).not.toBeNull();
+
+    // The appended page must be trimmed behind the viewport, not in front of
+    // it: the anchor row survives as the start of the kept window and the
+    // rows dropped at the back are published via nextAfter.
+    await expect
+      .poll(() => page.evaluate(async () => (await import("/js/logs.js")).getCursors().nextAfter))
+      .toBe(anchor.id + 200);
+    expect(await page.evaluate(async () => (await import("/js/logs.js")).getRows().map((r) => r.id)))
+      .toContain(anchor.id);
+    // ...and it must not have moved on screen.
+    expect(Math.abs((await rowScreenTop(page, anchor.id)) - anchor.screenTop)).toBeLessThanOrEqual(1);
+  } finally {
+    await page.unroute("**/api/v1/logs?*");
+    await page.evaluate(() => localStorage.removeItem("lls-max-rows"));
+  }
+});
+
+test("hard-cap trim while loading older history keeps the visible rows on screen", async ({ page }) => {
+  try {
+    await routeSyntheticLogs(page);
+    await page.evaluate(() => localStorage.setItem("lls-max-rows", "200"));
+    await page.reload();
+    await page.locator('.source-item[data-ip="127.0.0.1"]').click();
+    await expect(page.locator(".log-row")).toHaveCount(200); // ids 801..1000
+
+    // Grow the window to the hard limit (401..1000) with direct older loads.
+    const loadOlder = (b) => page.evaluate((before) => window.fetchLogs({ before, mode: "older" }), b);
+    await loadOlder(801);
+    await loadOlder(601);
+    expect(await page.evaluate(async () => (await import("/js/logs.js")).getRows().length)).toBe(600);
+
+    // Scroll to the top: the reader is now looking at rows 401... and the
+    // scroll handler loads 201..400, pushing the window over the hard limit.
+    const anchor = await page.evaluate(`(() => {
+      const list = document.getElementById("log-list");
+      list.scrollTop = 0;
+      return ${anchorProbe};
+    })()`);
+    expect(anchor.id).toBe(401);
+
+    await expect
+      .poll(() => page.evaluate(async () => (await import("/js/logs.js")).getCursors().nextAfter))
+      .toBe(801);
+    const ids = await page.evaluate(async () => (await import("/js/logs.js")).getRows().map((r) => r.id));
+    // only the newest rows beyond the hard limit were dropped...
+    expect(ids[0]).toBe(201);
+    expect(ids[ids.length - 1]).toBe(800);
+    // ...and the row the reader was looking at did not move on screen.
+    expect(Math.abs((await rowScreenTop(page, anchor.id)) - anchor.screenTop)).toBeLessThanOrEqual(1);
   } finally {
     await page.unroute("**/api/v1/logs?*");
     await page.evaluate(() => localStorage.removeItem("lls-max-rows"));
