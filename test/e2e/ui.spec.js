@@ -583,3 +583,37 @@ test("firmware controls are opt-in and failed updates are not displayed as insta
   await expect(page.locator('#firmware-progress')).toHaveText('Update failed');
   await expect(page.locator('#firmware-status')).toContainText('authentication failed');
 });
+
+test("live tail caps retained rows and keeps older rows loadable", async ({ page }) => {
+  const capSrv = await startServer();
+  try {
+    const line = (i) => `<14>lightinator app: nonce:777 ${1000 + i} nonce 777 message ${i}`;
+    const lines = Array.from({ length: 300 }, (_, i) => line(i));
+    await capSrv.sendSyslog(lines.slice(0, 150));
+
+    await page.goto(capSrv.baseUrl + "/");
+    // cap must be set before logs.js is (re)loaded
+    await page.evaluate(() => localStorage.setItem("lls-max-rows", "200"));
+    await page.reload();
+    await page.locator(".source-item").click();
+    await expect(page.locator(".log-row")).toHaveCount(150);
+
+    await capSrv.sendSyslog(lines.slice(150));
+    await page.evaluate(async () => { await window.fetchLogs(); });
+
+    // window slid: oldest rows dropped from DOM/memory but still loadable
+    await expect(page.locator(".log-row")).toHaveCount(200);
+    await expect(page.locator("#pager-info")).toHaveText("Showing last 200 of 300");
+    await expect(page.locator("#load-older-btn")).toBeVisible();
+    const ids = await page.evaluate(async () => (await import("/js/logs.js")).getRows().map((r) => r.id));
+    expect(ids.length).toBe(200);
+    expect(ids[199] - ids[0]).toBe(199);
+
+    await page.locator("#load-older-btn").click();
+    await expect(page.locator("#pager-info")).toHaveText(/Showing last \d+ of 300|All 300 entries/);
+    expect(await page.evaluate(async () => (await import("/js/logs.js")).getRows().length)).toBeGreaterThan(200);
+  } finally {
+    await capSrv.stop();
+    await page.evaluate(() => localStorage.removeItem("lls-max-rows"));
+  }
+});

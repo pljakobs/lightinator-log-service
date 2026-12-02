@@ -7,6 +7,19 @@ let nextBefore = null;
 // cursor for newer rows; null = window ends at the live tail
 let nextAfter = null;
 let allRows = [];
+// Cap on retained rows to keep the DOM and memory bounded; override with
+// localStorage key 'lls-max-rows' (minimum 200). Older rows stay reachable
+// via "Load older" / scroll-up because nextBefore is adjusted when trimming.
+const MAX_ROWS = (() => {
+  try {
+    const v = parseInt(localStorage.getItem('lls-max-rows') || '', 10);
+    if (Number.isFinite(v) && v >= 200) return v;
+  } catch {}
+  return 2000;
+})();
+// While the user reads scrolled-up history we tolerate overshoot up to this
+// hard limit before trimming anyway (protects long-lived tabs).
+const HARD_MAX_ROWS = MAX_ROWS * 3;
 let refreshTimer = null;
 let _lastRenderFilter = '';
 let _lastRenderIp = null;
@@ -99,19 +112,27 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
     else if (before != null) url += `&before=${before}`;
     const data = await fetchJson(url);
     if (generation !== sourceGeneration) return;
+    // When the device logged more rows than we retain since the last poll,
+    // don't page through the whole gap - restart the window at the live tail.
+    let tailReset = false;
     if (mode === 'tail' && allRows.length && data.items.length) {
-      const lastLoadedId = Math.max(...allRows.map(row => row.id));
+      const lastLoadedId = allRows[allRows.length - 1].id; // allRows is kept sorted by id
       const targetId = data.items[data.items.length - 1].id;
-      let cursor = lastLoadedId + 1;
-      while (cursor <= targetId) {
-        const page = await fetchJson(`${baseUrl}&from=${cursor}`);
-        if (generation !== sourceGeneration) return;
-        data.items.push(...page.items);
-        if (page.nextAfter == null || page.nextAfter <= cursor) break;
-        cursor = page.nextAfter;
+      if (targetId - lastLoadedId > MAX_ROWS) {
+        tailReset = true;
+      } else {
+        let cursor = lastLoadedId + 1;
+        while (cursor <= targetId) {
+          const page = await fetchJson(`${baseUrl}&from=${cursor}`);
+          if (generation !== sourceGeneration) return;
+          data.items.push(...page.items);
+          if (page.nextAfter == null || page.nextAfter <= cursor) break;
+          cursor = page.nextAfter;
+        }
       }
     }
-    if (mode === 'tail') {
+    let changed = mode !== 'tail' || tailReset;
+    if (mode === 'tail' && !tailReset) {
       const receivedIds = new Set(data.items.map(row => row.id));
       const pending = allRows.filter(row => row.crashDecode?.includes('decoding in progress') && !receivedIds.has(row.id));
       const updated = await Promise.all(pending.map(async row => {
@@ -125,7 +146,17 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
     }
 
     const merged = new Map(allRows.map(row => [row.id, row]));
-    for (const row of data.items) merged.set(row.id, { ...merged.get(row.id), ...row });
+    for (const row of data.items) {
+      const prev = merged.get(row.id);
+      if (!prev) {
+        merged.set(row.id, row);
+        changed = true;
+      } else if (prev.crashDecode !== row.crashDecode) {
+        merged.set(row.id, { ...prev, ...row });
+        changed = true;
+      }
+      // unchanged rows keep their existing object (and cached render state)
+    }
     if (mode === 'jump') {
       allRows = data.items;
       nextBefore = data.nextBefore;
@@ -136,6 +167,10 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
     } else if (mode === 'newer') {
       allRows = [...merged.values()].sort((first, second) => first.id - second.id);
       nextAfter = data.nextAfter;
+    } else if (tailReset) {
+      allRows = data.items.slice().sort((first, second) => first.id - second.id);
+      nextBefore = data.nextBefore;
+      nextAfter = null;
     } else {
       const wasEmpty = allRows.length === 0;
       allRows = [...merged.values()].sort((first, second) => first.id - second.id);
@@ -143,11 +178,25 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
       nextAfter = null;
     }
 
+    // Drop oldest rows beyond the cap while following the live tail; while the
+    // user reads scrolled-up history, only trim past the hard limit.
+    if (mode === 'tail' || mode === 'newer') {
+      const limit = (mode === 'newer' || isAtBottom()) ? MAX_ROWS : HARD_MAX_ROWS;
+      if (allRows.length > limit) {
+        allRows = allRows.slice(allRows.length - MAX_ROWS);
+        nextBefore = allRows[0].id;
+        changed = true;
+      }
+    }
+
     logCount.textContent = `${data.total} entries`;
     pagerInfo.textContent = nextAfter != null ? `Showing ${allRows.length} of ${data.total} (history)` :
       nextBefore != null ? `Showing last ${allRows.length} of ${data.total}` : `All ${allRows.length} entries`;
     loadOlderBtn.style.display = nextBefore != null ? '' : 'none';
-    renderLogs(mode === 'tail' ? 'keep' : mode === 'jump' ? 'top' : mode);
+    // On idle tail polls nothing changed - skip the (expensive) re-render.
+    if (changed || _lastRenderIp !== requestIp) {
+      renderLogs(mode === 'tail' ? 'keep' : mode === 'jump' ? 'top' : mode);
+    }
     updateBootNavButtons();
   } catch (e) {
     if (generation !== sourceGeneration) return;
@@ -244,8 +293,9 @@ function renderLogs(scrollMode = 'keep') {
   if (textFilter) {
     const matchIndices = new Set();
     bootRows.forEach((r, i) => {
-      if ((r.message||'').toLowerCase().includes(textFilter) || (r.tag||'').toLowerCase().includes(textFilter))
-        matchIndices.add(i);
+      // cache the lowercased haystack per row; message/tag never change
+      r._search ??= ((r.message || '') + '\n' + (r.tag || '')).toLowerCase();
+      if (r._search.includes(textFilter)) matchIndices.add(i);
     });
     if (ctxUnlimited) {
       displayRows = bootRows.map((row, i) => ({ row, isContext: !matchIndices.has(i) }));
@@ -310,15 +360,20 @@ function renderLogs(scrollMode = 'keep') {
     const isPending = r.crashDecode && r.crashDecode.includes('decoding in progress');
     const crashBtn = r.crashDecode ? `<button class="crash-btn${isPending ? ' pending' : ''}" data-id="${r.id}" title="${isPending ? 'Crash decode in progress…' : 'Click to view decoded stack trace'}">${isPending ? '&#x23F3; Decoding Crash…' : '&#x1F50D; View Crash Decode'}</button>` : '';
     if (rawMode) {
-      parts.push(`<div class="log-row raw-row${cls?' '+cls:''}${extraCls}">${crashBtn}${escHtml(r.raw||'')}</div>`);
+      r._rawHtml ??= escHtml(r.raw || '');
+      parts.push(`<div class="log-row raw-row${cls?' '+cls:''}${extraCls}">${crashBtn}${r._rawHtml}</div>`);
       continue;
     }
-    const time = fmtLogTime(r.receivedAt);
+    // cache formatted/escaped cells per row; they are immutable after ingest
+    r._timeHtml ??= fmtLogTime(r.receivedAt);
+    r._tagHtml ??= escHtml(r.tag || '');
+    r._appHtml ??= escHtml(r.app || '');
+    r._msgHtml ??= ansi_up.ansi_to_html(r.message || r.raw || '');
     const cellMap = {
-      time: `<span class="col-time">${time}</span>`,
-      tag:  `<span class="col-tag" title="${escHtml(r.tag||'')}">${escHtml(r.tag||'')}</span>`,
-      app:  `<span class="col-app" title="${escHtml(r.app||'')}">${escHtml(r.app||'')}</span>`,
-      msg:  `<span class="col-msg">${crashBtn}${ansi_up.ansi_to_html(r.message||r.raw||'')}</span>`,
+      time: `<span class="col-time">${r._timeHtml}</span>`,
+      tag:  `<span class="col-tag" title="${r._tagHtml}">${r._tagHtml}</span>`,
+      app:  `<span class="col-app" title="${r._appHtml}">${r._appHtml}</span>`,
+      msg:  `<span class="col-msg">${crashBtn}${r._msgHtml}</span>`,
     };
     parts.push(`<div class="log-row${cls?' '+cls:''}${extraCls}">${columns.filter(c => c.visible).map(c => cellMap[c.id]||'').join('')}</div>`);
   }
@@ -384,8 +439,14 @@ purgeBtn.addEventListener('click', async () => {
   await loadSources();
 });
 
-filterInput.addEventListener('input', () => { renderLogs(); updateBootNavButtons(); });
-document.getElementById('context-input').addEventListener('input', () => { renderLogs(); updateBootNavButtons(); });
+// Debounce filter re-renders so fast typing doesn't rebuild the list per keystroke.
+let _filterDebounce = null;
+function scheduleFilterRender() {
+  clearTimeout(_filterDebounce);
+  _filterDebounce = setTimeout(() => { renderLogs(); updateBootNavButtons(); }, 150);
+}
+filterInput.addEventListener('input', scheduleFilterRender);
+document.getElementById('context-input').addEventListener('input', scheduleFilterRender);
 
 document.getElementById('raw-mode-toggle').addEventListener('change', () => { updateGridTemplate(); renderLogs(); updateBootNavButtons(); });
 document.getElementById('sort-device-time').addEventListener('change', () => { renderLogs(); updateBootNavButtons(); });
