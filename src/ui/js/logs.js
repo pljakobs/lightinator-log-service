@@ -23,6 +23,7 @@ const HARD_MAX_ROWS = MAX_ROWS * 3;
 let refreshTimer = null;
 let _lastRenderFilter = '';
 let _lastRenderIp = null;
+let _renderStale = false; // list shows an error; next successful poll must re-render
 
 const sourcesList = document.getElementById('sources-list');
 const logList = document.getElementById('log-list');
@@ -114,22 +115,24 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
     if (generation !== sourceGeneration) return;
     // When the device logged more rows than we retain since the last poll,
     // don't page through the whole gap - restart the window at the live tail.
+    // Log IDs are allocated globally across all controllers, so the raw ID
+    // difference can be inflated by other IPs' traffic; bound catch-up by the
+    // number of rows actually fetched for this IP instead.
     let tailReset = false;
     if (mode === 'tail' && allRows.length && data.items.length) {
       const lastLoadedId = allRows[allRows.length - 1].id; // allRows is kept sorted by id
       const targetId = data.items[data.items.length - 1].id;
-      if (targetId - lastLoadedId > MAX_ROWS) {
-        tailReset = true;
-      } else {
-        let cursor = lastLoadedId + 1;
-        while (cursor <= targetId) {
-          const page = await fetchJson(`${baseUrl}&from=${cursor}`);
-          if (generation !== sourceGeneration) return;
-          data.items.push(...page.items);
-          if (page.nextAfter == null || page.nextAfter <= cursor) break;
-          cursor = page.nextAfter;
-        }
+      const gapRows = [];
+      let cursor = lastLoadedId + 1;
+      while (cursor <= targetId) {
+        const page = await fetchJson(`${baseUrl}&from=${cursor}`);
+        if (generation !== sourceGeneration) return;
+        gapRows.push(...page.items);
+        if (gapRows.length > MAX_ROWS) { tailReset = true; break; }
+        if (page.nextAfter == null || page.nextAfter <= cursor) break;
+        cursor = page.nextAfter;
       }
+      if (!tailReset) data.items.push(...gapRows);
     }
     let changed = mode !== 'tail' || tailReset;
     if (mode === 'tail' && !tailReset) {
@@ -187,6 +190,13 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
         nextBefore = allRows[0].id;
         changed = true;
       }
+    } else if (mode === 'older' && allRows.length > HARD_MAX_ROWS) {
+      // Directional cap while scrolling up through history: drop the newest
+      // rows and point nextAfter at them so they stay reachable by scrolling
+      // back down (or via the jump-to-end button).
+      nextAfter = allRows[MAX_ROWS].id;
+      allRows = allRows.slice(0, MAX_ROWS);
+      changed = true;
     }
 
     logCount.textContent = `${data.total} entries`;
@@ -194,13 +204,16 @@ async function fetchLogs({ before = null, from = null, mode = 'tail' } = {}) {
       nextBefore != null ? `Showing last ${allRows.length} of ${data.total}` : `All ${allRows.length} entries`;
     loadOlderBtn.style.display = nextBefore != null ? '' : 'none';
     // On idle tail polls nothing changed - skip the (expensive) re-render.
-    if (changed || _lastRenderIp !== requestIp) {
+    if (changed || _renderStale || _lastRenderIp !== requestIp) {
       renderLogs(mode === 'tail' ? 'keep' : mode === 'jump' ? 'top' : mode);
     }
     updateBootNavButtons();
   } catch (e) {
     if (generation !== sourceGeneration) return;
     logList.innerHTML = `<div class="empty">Error: ${escHtml(e.message)}</div>`;
+    // The list now shows the error instead of the retained rows; force the
+    // next successful poll to re-render even if it brings no new rows.
+    _renderStale = true;
   }
 }
 
@@ -269,6 +282,7 @@ function startResize(e) {
 // scrollMode: 'keep' (stick to bottom if already there), 'top', 'older' (keep
 // viewport anchored on the same rows after prepending), 'newer' (keep position)
 function renderLogs(scrollMode = 'keep') {
+  _renderStale = false; // every path below rewrites the list contents
   const rawFilter = filterInput.value.trim();
   let bootFilter = null;
   let textFilter = rawFilter.toLowerCase();
@@ -686,3 +700,4 @@ logList.addEventListener('click', (e) => {
 export { selectSource, fetchLogs, loadSources };
 export const getCurrentIp = () => currentIp;
 export const getRows = () => allRows;
+export const getCursors = () => ({ nextBefore, nextAfter });

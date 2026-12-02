@@ -617,3 +617,115 @@ test("live tail caps retained rows and keeps older rows loadable", async ({ page
     await page.evaluate(() => localStorage.removeItem("lls-max-rows"));
   }
 });
+
+test("tail catch-up is bounded by per-IP rows, not the global id gap", async ({ page }) => {
+  const capSrv = await startServer();
+  try {
+    const line = (i) => `<14>lightinator app: nonce:888 ${1000 + i} nonce 888 message ${i}`;
+    await capSrv.sendSyslog(Array.from({ length: 50 }, (_, i) => line(i)));
+
+    await page.goto(capSrv.baseUrl + "/");
+    await page.locator('.source-item[data-ip="127.0.0.1"]').click();
+    await expect(page.locator(".log-row")).toHaveCount(50);
+    const lastId = await page.evaluate(async () => {
+      const rows = (await import("/js/logs.js")).getRows();
+      return rows[rows.length - 1].id;
+    });
+
+    // Other controllers advance the global id counter far beyond MAX_ROWS
+    // while this IP gains only a single new row.
+    const row = {
+      id: lastId + 10000, receivedAt: new Date().toISOString(), sourceIp: "127.0.0.1",
+      priority: 14, tag: "lightinator", app: "app", message: "single new row",
+      raw: "single new row", boot: 1, crashRaw: null, crashDecode: null,
+    };
+    await page.route("**/api/v1/logs?*", (route) =>
+      route.fulfill({ json: { items: [row], total: 51, nextBefore: row.id, nextAfter: null } }));
+    await page.evaluate(() => window.fetchLogs());
+    await page.unroute("**/api/v1/logs?*");
+
+    // retained history must survive: 50 old rows plus the one new row
+    await expect(page.locator(".log-row")).toHaveCount(51);
+    await expect(page.locator(".log-row").last()).toContainText("single new row");
+  } finally {
+    await capSrv.stop();
+  }
+});
+
+test("scrolling up through history enforces the hard cap and keeps newer rows reachable", async ({ page }) => {
+  // Synthetic 1000-row dataset so the window can grow past HARD_MAX_ROWS (3x cap).
+  const TOTAL = 1000;
+  const mkRow = (id) => ({
+    id, receivedAt: new Date(1700000000000 + id * 1000).toISOString(), sourceIp: "127.0.0.1",
+    priority: 14, tag: "lightinator", app: "app", message: `row ${id}`,
+    raw: `row ${id}`, boot: 1, crashRaw: null, crashDecode: null,
+  });
+  try {
+    await page.route("**/api/v1/logs?*", (route) => {
+      const url = new URL(route.request().url());
+      const limit = Number(url.searchParams.get("limit") || 200);
+      const before = Number(url.searchParams.get("before") || 0);
+      const from = Number(url.searchParams.get("from") || 0);
+      let start, end; // inclusive id range, mirrors storage.getLogs semantics
+      if (from > 0) { start = from; end = Math.min(TOTAL, from + limit - 1); }
+      else if (before > 0) { end = before - 1; start = Math.max(1, end - limit + 1); }
+      else { end = TOTAL; start = TOTAL - limit + 1; }
+      const items = [];
+      for (let id = start; id <= end; id++) items.push(mkRow(id));
+      route.fulfill({ json: {
+        items, total: TOTAL,
+        nextBefore: start > 1 ? start : null,
+        nextAfter: from > 0 ? (end < TOTAL ? end + 1 : null) : (before > 0 ? before : null),
+      } });
+    });
+    // cap must be set before logs.js is (re)loaded
+    await page.evaluate(() => localStorage.setItem("lls-max-rows", "200"));
+    await page.reload();
+    await page.locator('.source-item[data-ip="127.0.0.1"]').click();
+    await expect(page.locator(".log-row")).toHaveCount(200); // ids 801..1000
+    // Collapse the rows so the list never becomes scrollable: no scroll events
+    // fire, so the scroll handler cannot race the direct fetchLogs calls below.
+    await page.addStyleTag({ content: "#log-list .log-row { display: none; }" });
+
+    const loadOlder = (b) => page.evaluate((before) => window.fetchLogs({ before, mode: "older" }), b);
+    await loadOlder(801); // 601..1000
+    await loadOlder(601); // 401..1000 - exactly at the hard limit (600)
+    expect(await page.evaluate(async () => (await import("/js/logs.js")).getRows().length)).toBe(600);
+    await loadOlder(401); // 201..1000 would exceed the hard limit -> newest rows trimmed
+
+    await expect(page.locator("#pager-info")).toContainText("(history)");
+    await expect(page.locator("#jump-end-btn")).toBeVisible();
+    const state = await page.evaluate(async () => {
+      const m = await import("/js/logs.js");
+      return { ids: m.getRows().map((r) => r.id), cursors: m.getCursors() };
+    });
+    // newest rows were discarded down to the cap...
+    expect(state.ids[0]).toBe(201);
+    expect(state.ids[state.ids.length - 1]).toBe(400);
+    // ...but stay reachable: nextAfter points at the first dropped row,
+    // exactly what the scroll-down handler passes to fetchLogs
+    expect(state.cursors.nextAfter).toBe(401);
+    await page.evaluate((from) => window.fetchLogs({ from, mode: "newer" }), state.cursors.nextAfter);
+    const ids = await page.evaluate(async () => (await import("/js/logs.js")).getRows().map((r) => r.id));
+    expect(ids[ids.length - 1]).toBe(600);
+  } finally {
+    await page.unroute("**/api/v1/logs?*");
+    await page.evaluate(() => localStorage.removeItem("lls-max-rows"));
+  }
+});
+
+test("log list recovers after a transient fetch failure", async ({ page }) => {
+  await page.locator('.source-item[data-ip="127.0.0.1"]').click();
+  await expect(page.locator(".log-row")).toHaveCount(15);
+
+  await page.route("**/api/v1/logs?*", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: "not json" }));
+  await page.evaluate(() => window.fetchLogs());
+  await expect(page.locator("#log-list .empty")).toContainText("Error");
+  await page.unroute("**/api/v1/logs?*");
+
+  // the next poll returns rows identical to the retained ones;
+  // the list must still re-render to replace the error
+  await page.evaluate(() => window.fetchLogs());
+  await expect(page.locator(".log-row")).toHaveCount(15);
+});
