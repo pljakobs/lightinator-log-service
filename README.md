@@ -366,6 +366,11 @@ Error`, `pc=… sp=… excvaddr=…`, `epc1=…`) starts collection of the follo
 register and stack lines. Logger prefixes are stripped, and truncated stack data
 is recovered from the stored log when a decode is rerun.
 
+If the stack heading is lost, the first stack row still starts the stack
+section. If the trigger itself is lost, the rows remain ordinary logs. The
+service warns on the first row with the source IP and record ID, then suppresses
+repeat warnings for that boot until the rows stop for 5 seconds.
+
 Collection ends at the first line that is not crash content, after 5 s without
 a new line, or after 1024 lines. Crash content is any line logged by
 `reportCrashDump` or any line that matches the dump grammar:
