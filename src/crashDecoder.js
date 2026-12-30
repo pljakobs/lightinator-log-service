@@ -950,7 +950,7 @@ class CrashDecoder {
       const decoderInput = lines.join("\n") + "\n\n";
       const stackRows = decoderInput.split("\n").filter(line => STACK_LINE_RE.test(line)).length;
       console.info(`CrashDecoder: spawning python3 script=${cfg.script} elf=${path.resolve(elfPath)} cwd=${cwd || process.cwd()} input=${lines.length} lines/${stackRows} stack rows/${Buffer.byteLength(decoderInput)} bytes`);
-      const proc = spawn("python3", [cfg.script, path.resolve(elfPath)], {
+      const proc = spawn("python3", [cfg.script, "--elf", path.resolve(elfPath)], {
         env,
         cwd,
         stdio: ["pipe", "pipe", "pipe"],

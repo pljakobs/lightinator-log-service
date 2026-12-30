@@ -26,7 +26,7 @@ async function testDecoders(toolsDir) {
       const dump = soc === "esp8266"
         ? `***** Fatal exception 28 (LoadProhibited)\npc=${pc} sp=0x3ffff000 excvaddr=0x00000000\nStack dump:\n3ffff000: 40201010 00000000 00000000 00000000\n\n`
         : `Guru Meditation Error: Core 0 panic\nCore 0 register dump:\n${soc === "esp32c3" ? "MEPC" : "PC"} : ${pc}  ${soc === "esp32c3" ? "MCAUSE" : "EXCCAUSE"} : 0x00000005\n\n`;
-      const decoded = execFileSync("python3", [path.join(toolsDir, `decode-${arch === "Esp8266" ? "esp8266" : "esp32"}.py`), elf], {
+      const decoded = execFileSync("python3", [path.join(toolsDir, `decode-${arch === "Esp8266" ? "esp8266" : "esp32"}.py`), "--elf", elf], {
         input: dump, encoding: "utf8", env: { ...process.env, SMING_ARCH: arch, SMING_SOC: soc },
       });
       assert.match(decoded, /_start/);
