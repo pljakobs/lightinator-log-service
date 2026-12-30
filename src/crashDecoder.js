@@ -66,7 +66,10 @@ function extractCrashFingerprint(decodedText) {
 const CRASH_TRIGGER_RE = /(?:Fatal exception|Guru Meditation Error|pc=0x[0-9a-f]+\s+sp=0x[0-9a-f]+\s+excvaddr=0x[0-9a-f]+|epc1=0x[0-9a-f]+)/i;
 const STACK_HEADER_RE = /(?:[Ss]tack dump:|[Ss]tack memory:|Backtrace:)/i;
 const STACK_LINE_RE = /^[0-9a-f]{8}:\s+(?:0x)?[0-9a-f]{8}/i;
-const BACKTRACE_LINE_RE = /(?:Backtrace:\s*)?(?:0x[0-9a-f]{8}:0x[0-9a-f]{8}\s*)+/i;
+// Without a trigger, require a complete row rather than a hex prefix in an ordinary log.
+const COMPLETE_STACK_LINE_RE = /^[0-9a-f]{8}:(?:\s+(?:0x)?[0-9a-f]{8})+$/i;
+const BACKTRACE_LINE_RE = /^(?:Backtrace:\s*)?(?:0x[0-9a-f]{8}:0x[0-9a-f]{8}\s*)+(?:\|<-CORRUPTED)?\s*$/i;
+const FRAME_LINE_RE = /^#\d+\s+pc=0x[0-9a-f]+\s*$/i;
 const CRASH_REPORTER_RE = /(?:^|::)reportCrashDump:/;
 // Grammar of lines that may appear inside a crash dump (after logger-prefix normalization).
 // Anything else ends collection, so lost UDP lines cannot make the dump absorb normal logs.
@@ -74,12 +77,12 @@ const CRASH_DUMP_LINE_RES = [
   CRASH_TRIGGER_RE,
   STACK_HEADER_RE,
   STACK_LINE_RE,
-  /^(?:Backtrace:\s*)?(?:0x[0-9a-f]{8}:0x[0-9a-f]{8}\s*)+(?:\|<-CORRUPTED)?\s*$/i,
+  BACKTRACE_LINE_RE,
   /^(?:[a-z]\w*=(?:0x)?[0-9a-f]+\s*)+$/i,                     // epc2=0x.. exccause=4 reason=3
   /^(?:[A-Z][A-Z0-9]*\s*:\s*0x[0-9a-f]{8}\s*)+$/,             // PC      : 0x400d5ca5  PS      : ...
   /^Core\s+\d+\s+register dump:\s*$/i,
   /^Backtrace\s*\(\d+ frames?\):\s*$/i,
-  /^#\d+\s+pc=0x[0-9a-f]+\s*$/i,
+  FRAME_LINE_RE,
   /^\*{3}.*\*{3}/,                                             // *** CORE DUMP FOUND *** ...
   /^Corrupted SP:/i,
   /^Stack dump skipped\b/i,
@@ -92,6 +95,16 @@ const CRASH_DUMP_LINE_RES = [
   /^Rebooting\.\.\.\s*$/i,
 ];
 const MAX_CRASH_DUMP_LINES = 1024;
+const DUMP_IDLE_MS = 5000;
+
+function isStackRow(line, addressPattern = STACK_LINE_RE) {
+  return addressPattern.test(line) || BACKTRACE_LINE_RE.test(line) || FRAME_LINE_RE.test(line);
+}
+
+function differentBoot(first, next) {
+  if (first.bootNonce != null && next.bootNonce != null) return first.bootNonce !== next.bootNonce;
+  return first.boot != null && next.boot != null && first.boot !== next.boot;
+}
 
 function isCrashDumpLine(rawMsg, cleanMsg) {
   return CRASH_REPORTER_RE.test(stripAnsi(rawMsg)) || CRASH_DUMP_LINE_RES.some(re => re.test(cleanMsg));
@@ -197,14 +210,17 @@ class CrashDecoder {
     let state = this._collecting.get(ip);
     const isTrigger = CRASH_TRIGGER_RE.test(cleanMsg);
 
-    // A trigger once the stack section has been seen belongs to a new report.
-    if (state && isTrigger && state.inStack) {
+    // A new boot or a trigger after the stack section starts a separate report.
+    if (state && (differentBoot(state.triggerRecord, record) || (isTrigger && state.inStack))) {
       this._finalize(ip);
       state = null;
     }
 
     if (!state) {
-      if (!isTrigger) return false;
+      if (!isTrigger) {
+        if (isStackRow(cleanMsg, COMPLETE_STACK_LINE_RE)) this._warnMissingTrigger(record);
+        return false;
+      }
 
       const isStackHeader = STACK_HEADER_RE.test(cleanMsg);
       const triggerRecordId = record.id;
@@ -222,7 +238,7 @@ class CrashDecoder {
         },
         lines: [cleanMsg],
         inStack: isStackHeader,
-        timer: setTimeout(() => this._finalize(ip), 5000),
+        timer: setTimeout(() => this._finalize(ip), DUMP_IDLE_MS),
       });
 
       if (this.storage && triggerRecordId) {
@@ -239,15 +255,28 @@ class CrashDecoder {
 
     clearTimeout(state.timer);
     state.lines.push(cleanMsg);
-    if (STACK_HEADER_RE.test(cleanMsg)) state.inStack = true;
+    if (STACK_HEADER_RE.test(cleanMsg) || isStackRow(cleanMsg)) state.inStack = true;
 
     if (state.lines.length >= MAX_CRASH_DUMP_LINES) {
       this._log(ip, state.triggerRecordId, `Dump reached ${MAX_CRASH_DUMP_LINES} lines; finishing collection`, "warn");
       this._finalize(ip);
     } else {
-      state.timer = setTimeout(() => this._finalize(ip), 5000);
+      state.timer = setTimeout(() => this._finalize(ip), DUMP_IDLE_MS);
     }
     return true;
+  }
+
+  _warnMissingTrigger({ sourceIp, id, bootNonce, boot }) {
+    const key = `${sourceIp}/${bootNonce ?? boot ?? ""}`;
+    this._missingTriggers ??= new Map();
+    const pending = this._missingTriggers.get(key);
+    if (pending) {
+      pending.refresh();
+      return;
+    }
+    const timer = setTimeout(() => this._missingTriggers.delete(key), DUMP_IDLE_MS);
+    this._missingTriggers.set(key, timer.unref());
+    this._log(sourceIp, id, "Stack row without a crash trigger; skipping decode", "warn");
   }
 
   _finalize(ip) {
@@ -729,30 +758,28 @@ class CrashDecoder {
   }
 
   _recoverStoredStackRows(triggerRecordId, ip, boot, rawLog) {
-    if (!this.db || !rawLog || !STACK_HEADER_RE.test(rawLog)) return rawLog;
-    const existingStackRows = rawLog.split("\n").filter(line =>
-      STACK_LINE_RE.test(normalizeCrashDumpLine(line)) || BACKTRACE_LINE_RE.test(normalizeCrashDumpLine(line))
-    ).length;
-    const rows = this.db.prepare(`SELECT message FROM logs
+    if (!this.db || !rawLog || !(CRASH_TRIGGER_RE.test(rawLog) || STACK_HEADER_RE.test(rawLog))) return rawLog;
+    const existingStackRows = rawLog.split("\n").filter(line => isStackRow(normalizeCrashDumpLine(line))).length;
+    const rows = this.db.prepare(`SELECT id, boot_nonce AS bootNonce, message FROM logs
       WHERE ip = ? AND boot IS ? AND id >= ? ORDER BY id ASC LIMIT 64`).all(ip, boot ?? null, triggerRecordId);
+    // The trigger may have been pruned while the archived dump was retained.
+    if (rows[0]?.id !== triggerRecordId) return rawLog;
     const recovered = [];
     let inStack = false;
     let recoveredStackRows = 0;
 
     for (const row of rows) {
+      if (differentBoot(rows[0], row)) break;
       const line = normalizeCrashDumpLine(row.message);
-      if (!inStack) {
-        if (recovered.length && !isCrashDumpLine(row.message, line)) break;
-        recovered.push(line);
-        if (STACK_HEADER_RE.test(line)) inStack = true;
-        continue;
-      }
-      if (STACK_LINE_RE.test(line) || BACKTRACE_LINE_RE.test(line)) {
-        recovered.push(line);
+      if (isStackRow(line)) {
+        inStack = true;
         recoveredStackRows++;
-      } else {
+      } else if (inStack || !isCrashDumpLine(row.message, line)) {
         break;
+      } else if (STACK_HEADER_RE.test(line)) {
+        inStack = true;
       }
+      recovered.push(line);
     }
 
     if (recoveredStackRows <= existingStackRows) return rawLog;
